@@ -73,6 +73,7 @@ Purpose: Stores users belonging to a company.
 | email | String | User email |
 | password | String | Password hash (must be hashed before storage) |
 | roleId | ObjectId | Associated role |
+| isTenantAdmin | Boolean | Marks the single initial tenant administrator |
 | isActive | Boolean | Account status |
 | createdAt | Date | Creation timestamp |
 | updatedAt | Date | Last update timestamp |
@@ -80,6 +81,7 @@ Purpose: Stores users belonging to a company.
 Indexes:
 - Unique index on email within each tenant database.
 - Index on roleId.
+- Unique partial index on `isTenantAdmin` (`partialFilterExpression: { isTenantAdmin: true }`) to guarantee at most one initial tenant administrator per tenant.
 
 ### 3.2 Role
 
@@ -94,7 +96,7 @@ Purpose: Defines roles and permissions within a tenant.
 | updatedAt | Date | Last update timestamp |
 
 Indexes:
-- Index on name.
+- Unique index on name.
 
 ### 3.3 Invitation
 
@@ -191,18 +193,26 @@ It creates the Company A and Company B demo tenant records in the master databas
 | Master database database-name mapping | Implemented |
 | Demo tenant seed script | Implemented |
 | Actual database index verification | Verified – 7/7 Phase 1 checks passed |
-| Authentication and JWT | Pending |
+| Authentication and JWT | Implemented (Phase 2) |
 | Advanced RBAC | Pending |
 | Tenant CRUD APIs | Pending |
 | Usage tracking and Stripe billing | Pending |
 
-## 9. Future Work
+## 9. Phase 2 Authentication & Security Architecture
 
-- Password hashing and tenant-bound JWT authentication.
+- **Password Security:** `bcryptjs` with work factor `12`, `password` field marked `select: false` with a `toJSON` transform that strips `password` and `__v`.
+- **Idempotent Role Provisioning:** `Admin` (`["*"]`) and `Viewer` (`["records:read", "users:read"]`) roles are upserted idempotently with a unique index on `Role.name`.
+- **Race-Safe Initial Admin:** The first user in a tenant receives `Admin` (`isTenantAdmin: true`); concurrent first-user races fall back to `Viewer` on duplicate partial index violation (`11000`).
+- **Tenant-Bound JWTs:** Signed with `JWT_SECRET`, `sub` (user ID), `tenantId`, `iss: "tenantos-api"`, `aud: "tenantos-client"`, and `1h` expiration.
+- **Cross-Tenant Enforcement:** `authMiddleware` verifies that `decoded.tenantId === req.tenant._id.toString()` (returning `403` on mismatch) and reloads the user's active status and current role/permissions from the tenant DB.
+- **HTTP & Payload Hardening:** `helmet`, restricted `cors`, `express.json({ limit: "100kb" })`, Express 5-compatible NoSQL injection key rejection, global + auth-specific rate limiting, and sanitized central error handling.
+
+## 10. Future Work
+
 - Dynamic role and permission management.
 - Tenant-specific CRUD operations.
 - Invitation workflow and token security.
 - Usage tracking and Stripe metered billing.
-- Automated security tests and automated backup scheduling.
+- Automated backup scheduling.
 
-**Document status:** Phase 1 database architecture implemented and verified. All 7 consolidated verification checks passed. Manual backup/restore procedures documented. Authentication, authorization, tenant CRUD, usage tracking and billing remain pending.
+**Document status:** Phase 1 database architecture and Phase 2 authentication & security implemented. Local automated security tests (13/13) pass; live MongoDB Atlas checks require whitelisting the current IP in Atlas.

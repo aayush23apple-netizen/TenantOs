@@ -21,6 +21,6 @@ const roleSchema = new mongoose.Schema(
     }
 );
 
-roleSchema.index({ name: 1 });
+roleSchema.index({ name: 1 }, { unique: true, name: "role_name_unique" });
 
 module.exports = roleSchema;
