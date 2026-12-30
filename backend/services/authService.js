@@ -1,5 +1,6 @@
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+const { DEFAULT_ROLES } = require("../config/permissions");
 
 const SALT_ROUNDS = 12;
 const TOKEN_EXPIRY = process.env.JWT_EXPIRES_IN || "1h";
@@ -89,24 +90,29 @@ const getSafeUser = (user, role) => ({
 });
 
 const provisionDefaultRoles = async (Role) => {
-    const defaults = [
-        {
-            name: "Admin",
-            description: "Tenant administrator",
-            permissions: ["*"]
-        },
-        {
-            name: "Viewer",
-            description: "Read-only tenant access",
-            permissions: ["records:read", "users:read"]
-        }
-    ];
+    for (const [name, definition] of Object.entries(DEFAULT_ROLES)) {
+        const role = {
+            name,
+            normalizedName: name.toLowerCase(),
+            description: definition.description,
+            permissions: [...definition.permissions],
+            isSystem: true
+        };
 
-    for (const role of defaults) {
         try {
             await Role.updateOne(
-                { name: role.name },
-                { $setOnInsert: role },
+                { name },
+                {
+                    $set: {
+                        normalizedName: role.normalizedName,
+                        description: role.description,
+                        permissions: role.permissions,
+                        isSystem: role.isSystem
+                    },
+                    $setOnInsert: {
+                        name: role.name
+                    }
+                },
                 { upsert: true, runValidators: true }
             );
         } catch (error) {

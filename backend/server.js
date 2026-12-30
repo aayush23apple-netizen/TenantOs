@@ -12,6 +12,7 @@ const connectDB = require("./config/database");
 const tenantResolver = require("./services/tenantResolver");
 const authenticate = require("./middleware/authMiddleware");
 const authRoutes = require("./routes/authRoutes");
+const roleRoutes = require("./routes/roleRoutes");
 
 const app = express();
 
@@ -103,6 +104,7 @@ app.get("/api/health", (req, res) => {
 app.use("/api/tenant", tenantResolver);
 
 // Authentication routes.
+app.use("/api/tenant/roles", roleRoutes);
 app.use("/api/tenant/auth", authRoutes);
 
 app.get("/api/tenant/info", authenticate, (req, res) => {

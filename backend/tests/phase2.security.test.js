@@ -4,6 +4,7 @@ const http = require("node:http");
 const crypto = require("node:crypto");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+const { ALL_PERMISSIONS } = require("../config/permissions");
 
 process.env.NODE_ENV = "test";
 process.env.JWT_SECRET = process.env.JWT_SECRET || "test-only-secret-key-32-chars-min";
@@ -30,21 +31,114 @@ const createInMemoryTenantStore = () => {
     const makeRoleModel = (state) => ({
         async updateOne(filter, update, options = {}) {
             const existing = state.roles.find((r) => r.name === filter.name);
-            if (!existing && options.upsert) {
+
+            if (existing) {
+                Object.assign(existing, update.$set || {});
+                return { upsertedCount: 0 };
+            }
+
+            if (options.upsert) {
                 const doc = {
                     _id: createObjectId(),
-                    ...(update.$setOnInsert || {})
+                    ...(update.$setOnInsert || {}),
+                    ...(update.$set || {})
                 };
+
                 state.roles.push(doc);
                 return { upsertedCount: 1 };
             }
+
             return { upsertedCount: 0 };
         },
+
         async findOne(filter) {
-            return state.roles.find((r) => r.name === filter.name) || null;
+            if (Array.isArray(filter?.$or)) {
+                return state.roles.find((r) =>
+                    filter.$or.some((cond) => {
+                        if (cond.normalizedName !== undefined) {
+                            const norm = (r.normalizedName || r.name || "").toLowerCase();
+                            return norm === cond.normalizedName;
+                        }
+                        if (cond.name instanceof RegExp) {
+                            return cond.name.test(r.name);
+                        }
+                        return r.name === cond.name;
+                    })
+                ) || null;
+            }
+            if (filter?.name instanceof RegExp) {
+                return state.roles.find((r) => filter.name.test(r.name)) || null;
+            }
+            return state.roles.find((r) => r.name === filter?.name) || null;
         },
+
         async findById(id) {
-            return state.roles.find((r) => r._id.toString() === id.toString()) || null;
+            return state.roles.find(
+                (r) => r._id.toString() === id.toString()
+            ) || null;
+        },
+
+        find() {
+            return {
+                select() {
+                    return {
+                        async sort() {
+                            return [...state.roles].sort(
+                                (a, b) => a.name.localeCompare(b.name)
+                            );
+                        }
+                    };
+                }
+            };
+        },
+
+        async create(data) {
+            const norm = (data.normalizedName || data.name || "").toLowerCase();
+            if (
+                state.roles.some(
+                    (r) => r.name === data.name || (r.normalizedName || r.name || "").toLowerCase() === norm
+                )
+            ) {
+                const error = new Error("Duplicate role");
+                error.code = 11000;
+                throw error;
+            }
+
+            const role = {
+                _id: createObjectId(),
+                normalizedName: norm,
+                ...data,
+
+                async save() {
+                    const currentNorm = (this.normalizedName || this.name || "").toLowerCase();
+                    if (
+                        state.roles.some(
+                            (r) =>
+                                r._id.toString() !== this._id.toString() &&
+                                (r.name === this.name ||
+                                    (r.normalizedName || r.name || "").toLowerCase() === currentNorm)
+                        )
+                    ) {
+                        const error = new Error("Duplicate role");
+                        error.code = 11000;
+                        throw error;
+                    }
+                    return this;
+                },
+
+                async deleteOne() {
+                    const index = state.roles.findIndex(
+                        (r) => r._id.toString() === this._id.toString()
+                    );
+
+                    if (index !== -1) {
+                        state.roles.splice(index, 1);
+                    }
+                }
+            };
+
+            state.roles.push(role);
+            return role;
         }
     });
 
@@ -65,7 +159,11 @@ const createInMemoryTenantStore = () => {
             findOne(filter) {
                 let includePassword = false;
                 const exec = async () => {
-                    const found = state.users.find((u) => u.email === filter.email);
+                    const found = state.users.find((u) =>
+                        Object.entries(filter).every(([key, value]) =>
+                            u[key]?.toString() === value?.toString()
+                        )
+                    );
                     return sanitizeUser(found, includePassword);
                 };
                 return {
@@ -426,7 +524,7 @@ describe("Phase 2 Authentication & Multi-Tenant Security Suite", () => {
             assert.equal(res.status, 200);
             assert.equal(res.data.data.user.email, "alice@companya.com");
             assert.equal(res.data.data.user.role, "Admin");
-            assert.deepEqual(res.data.data.user.permissions, ["*"]);
+            assert.deepEqual(res.data.data.user.permissions, ALL_PERMISSIONS);
             assert.equal(res.data.data.tenant.subdomain, "company-a");
         });
 
@@ -513,4 +611,336 @@ describe("Phase 2 Authentication & Multi-Tenant Security Suite", () => {
             assert.ok(malformed.headers.get("x-content-type-options"));
         });
     });
+
+
+describe("Phase 3 - HTTP Role-Based Access Control Tests", () => {
+    it("allows Admin to create, update, list, and delete custom roles", async () => {
+        const registration = await request("/api/tenant/auth/register", {
+            method: "POST",
+            tenant: "company-a",
+            body: {
+                name: "Admin User",
+                email: "admin@companya.com",
+                password: "Password123!"
+            }
+        });
+
+        const token = registration.data.data.token;
+
+        const created = await request("/api/tenant/roles", {
+            method: "POST",
+            tenant: "company-a",
+            token,
+            body: {
+                name: "Analyst",
+                permissions: ["users:read", "records:read"],
+                description: "Analyst access"
+            }
+        });
+
+        assert.equal(created.status, 201);
+        assert.equal(created.data.data.name, "Analyst");
+
+        const roleId = created.data.data._id;
+
+        const listed = await request("/api/tenant/roles", {
+            tenant: "company-a",
+            token
+        });
+
+        assert.equal(listed.status, 200);
+        assert.ok(listed.data.data.some((role) => role.name === "Analyst"));
+
+        const updated = await request(`/api/tenant/roles/${roleId}`, {
+            method: "PATCH",
+            tenant: "company-a",
+            token,
+            body: {
+                name: "Senior Analyst",
+                permissions: ["users:read"]
+            }
+        });
+
+        assert.equal(updated.status, 200);
+        assert.equal(updated.data.data.name, "Senior Analyst");
+
+        const deleted = await request(`/api/tenant/roles/${roleId}`, {
+            method: "DELETE",
+            tenant: "company-a",
+            token
+        });
+
+        assert.equal(deleted.status, 200);
+        assert.equal(deleted.data.data.name, "Senior Analyst");
+    });
+
+    it("allows Manager and Viewer to list roles but denies role modifications", async () => {
+        const admin = await request("/api/tenant/auth/register", {
+            method: "POST",
+            tenant: "company-a",
+            body: {
+                name: "Admin",
+                email: "admin@companya.com",
+                password: "Password123!"
+            }
+        });
+
+        const viewer = await request("/api/tenant/auth/register", {
+            method: "POST",
+            tenant: "company-a",
+            body: {
+                name: "Viewer",
+                email: "viewer@companya.com",
+                password: "Password123!"
+            }
+        });
+
+        const managerUser = await request("/api/tenant/auth/register", {
+            method: "POST",
+            tenant: "company-a",
+            body: {
+                name: "Manager",
+                email: "manager@companya.com",
+                password: "Password123!"
+            }
+        });
+
+        const db = store.databases.get("tenant_company-a");
+        const managerRole = db.roles.find((role) => role.name === "Manager");
+        const managerAccount = db.users.find(
+            (user) => user.email === "manager@companya.com"
+        );
+
+        assert.ok(managerRole);
+        assert.ok(managerAccount);
+        managerAccount.roleId = managerRole._id;
+
+        const tokens = [
+            viewer.data.data.token,
+            managerUser.data.data.token
+        ];
+
+        for (const token of tokens) {
+            const listed = await request("/api/tenant/roles", {
+                tenant: "company-a",
+                token
+            });
+
+            assert.equal(listed.status, 200);
+
+            const created = await request("/api/tenant/roles", {
+                method: "POST",
+                tenant: "company-a",
+                token,
+                body: { name: "Restricted Role" }
+            });
+
+            assert.equal(created.status, 403);
+        }
+
+        const role = db.roles.find((item) => item.name === "Viewer");
+
+        for (const token of tokens) {
+            const updated = await request(`/api/tenant/roles/${role._id}`, {
+                method: "PATCH",
+                tenant: "company-a",
+                token,
+                body: { description: "Unauthorized update" }
+            });
+
+            const deleted = await request(`/api/tenant/roles/${role._id}`, {
+                method: "DELETE",
+                tenant: "company-a",
+                token
+            });
+
+            assert.equal(updated.status, 403);
+            assert.equal(deleted.status, 403);
+        }
+    });
+
+    it("rejects unauthenticated access and protects system roles", async () => {
+        const unauthenticated = await request("/api/tenant/roles", {
+            tenant: "company-a"
+        });
+
+        assert.equal(unauthenticated.status, 401);
+
+        const registration = await request("/api/tenant/auth/register", {
+            method: "POST",
+            tenant: "company-a",
+            body: {
+                name: "Admin",
+                email: "admin@companya.com",
+                password: "Password123!"
+            }
+        });
+
+        const token = registration.data.data.token;
+        const db = store.databases.get("tenant_company-a");
+        const adminRole = db.roles.find((role) => role.name === "Admin");
+
+        const updated = await request(`/api/tenant/roles/${adminRole._id}`, {
+            method: "PATCH",
+            tenant: "company-a",
+            token,
+            body: { name: "Super Admin" }
+        });
+
+        const deleted = await request(`/api/tenant/roles/${adminRole._id}`, {
+            method: "DELETE",
+            tenant: "company-a",
+            token
+        });
+
+        assert.equal(updated.status, 403);
+        assert.equal(deleted.status, 403);
+    });
+
+    it("enforces cross-tenant isolation and input validation on role endpoints", async () => {
+        const adminA = await request("/api/tenant/auth/register", {
+            method: "POST",
+            tenant: "company-a",
+            body: {
+                name: "Admin A",
+                email: "admina@companya.com",
+                password: "Password123!"
+            }
+        });
+        const adminB = await request("/api/tenant/auth/register", {
+            method: "POST",
+            tenant: "company-b",
+            body: {
+                name: "Admin B",
+                email: "adminb@companyb.com",
+                password: "Password123!"
+            }
+        });
+
+        const tokenA = adminA.data.data.token;
+        const tokenB = adminB.data.data.token;
+
+        const createdB = await request("/api/tenant/roles", {
+            method: "POST",
+            tenant: "company-b",
+            token: tokenB,
+            body: { name: "Tenant B Analyst", permissions: ["records:read"] }
+        });
+        assert.equal(createdB.status, 201);
+        const roleBId = createdB.data.data._id;
+
+        // Company A JWT cannot access Company B role endpoints
+        const crossList = await request("/api/tenant/roles", {
+            tenant: "company-b",
+            token: tokenA
+        });
+        const crossCreate = await request("/api/tenant/roles", {
+            method: "POST",
+            tenant: "company-b",
+            token: tokenA,
+            body: { name: "Hijack", permissions: ["users:read"] }
+        });
+        const crossPatch = await request(`/api/tenant/roles/${roleBId}`, {
+            method: "PATCH",
+            tenant: "company-b",
+            token: tokenA,
+            body: { description: "Hijacked" }
+        });
+        const crossDelete = await request(`/api/tenant/roles/${roleBId}`, {
+            method: "DELETE",
+            tenant: "company-b",
+            token: tokenA
+        });
+        assert.equal(crossList.status, 403);
+        assert.equal(crossCreate.status, 403);
+        assert.equal(crossPatch.status, 403);
+        assert.equal(crossDelete.status, 403);
+
+        // Company A cannot modify Company B's role ID even on Company A's own endpoint
+        const isolatedPatch = await request(`/api/tenant/roles/${roleBId}`, {
+            method: "PATCH",
+            tenant: "company-a",
+            token: tokenA,
+            body: { description: "Cross DB" }
+        });
+        assert.equal(isolatedPatch.status, 404);
+
+        // Invalid permission payloads, case-insensitive duplicates, empty/malformed updates, assigned-role delete
+        const invalidPerm = await request("/api/tenant/roles", {
+            method: "POST",
+            tenant: "company-a",
+            token: tokenA,
+            body: { name: "Bad Perm", permissions: ["root:all"] }
+        });
+        assert.equal(invalidPerm.status, 400);
+
+        const createdA = await request("/api/tenant/roles", {
+            method: "POST",
+            tenant: "company-a",
+            token: tokenA,
+            body: { name: "Analyst", permissions: ["users:read"] }
+        });
+        assert.equal(createdA.status, 201);
+
+        const caseDup = await request("/api/tenant/roles", {
+            method: "POST",
+            tenant: "company-a",
+            token: tokenA,
+            body: { name: "analyst", permissions: ["users:read"] }
+        });
+        assert.equal(caseDup.status, 409);
+
+        const emptyPatch = await request(`/api/tenant/roles/${createdA.data.data._id}`, {
+            method: "PATCH",
+            tenant: "company-a",
+            token: tokenA,
+            body: {}
+        });
+        const systemFlagPatch = await request(`/api/tenant/roles/${createdA.data.data._id}`, {
+            method: "PATCH",
+            tenant: "company-a",
+            token: tokenA,
+            body: { isSystem: true }
+        });
+        assert.equal(emptyPatch.status, 400);
+        assert.equal(systemFlagPatch.status, 400);
+
+        // Assign custom role to a user and confirm deletion is blocked (409)
+        const secondUser = await request("/api/tenant/auth/register", {
+            method: "POST",
+            tenant: "company-a",
+            body: { name: "Worker", email: "worker@companya.com", password: "Password123!" }
+        });
+        assert.equal(secondUser.status, 201);
+        const dbA = store.databases.get("tenant_company-a");
+        const worker = dbA.users.find((u) => u.email === "worker@companya.com");
+        worker.roleId = createdA.data.data._id;
+
+        const deleteAssigned = await request(`/api/tenant/roles/${createdA.data.data._id}`, {
+            method: "DELETE",
+            tenant: "company-a",
+            token: tokenA
+        });
+        assert.equal(deleteAssigned.status, 409);
+
+        // Concurrent case-insensitive duplicate role creation: one 201, one 409
+        const [conc1, conc2] = await Promise.all([
+            request("/api/tenant/roles", {
+                method: "POST",
+                tenant: "company-a",
+                token: tokenA,
+                body: { name: "SecurityLead", permissions: ["users:read"] }
+            }),
+            request("/api/tenant/roles", {
+                method: "POST",
+                tenant: "company-a",
+                token: tokenA,
+                body: { name: "securitylead", permissions: ["users:read"] }
+            })
+        ]);
+        const statuses = [conc1.status, conc2.status].sort((a, b) => a - b);
+        assert.deepEqual(statuses, [201, 409]);
+    });
+});
+
 });
